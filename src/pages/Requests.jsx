@@ -1,5 +1,7 @@
-import { useEffect, useState, useMemo, useCallback } from 'react'
+import { useEffect, useState, useMemo, useCallback, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
+import { collection, doc } from 'firebase/firestore'
+import { db } from '../firebase'
 import { useAuth } from '../context/AuthContext'
 import { getUserProfile } from '../firebase/users'
 import {
@@ -13,7 +15,11 @@ import {
 import { subscribeHighRiskAreas } from '../firebase/highRiskAreas'
 import { subscribePriorityCriteria } from '../firebase/priorityCriteria'
 import { DISASTER_TYPES, NAGA_BARANGAYS_LIST as ALL_NAGA_BARANGAYS } from '../firebase/incidents'
-import { formatFileSize } from '../firebase/evidence'
+import {
+  formatFileSize,
+  validateEvidenceFile,
+  uploadEvidenceFile,
+} from '../firebase/evidence'
 import {
   DEFAULT_PRIORITY_CRITERIA,
   evaluateRequestPriority,
@@ -62,6 +68,9 @@ import {
   ExternalLink,
   Paperclip,
   MessageSquare,
+  Upload,
+  Image as ImageIcon,
+  ZoomIn,
 } from 'lucide-react'
 
 const STATUS_FILTERS = [
@@ -233,6 +242,11 @@ export default function Requests() {
   const [detailRequest, setDetailRequest] = useState(null)
   const [editingRequest, setEditingRequest] = useState(null)
   const [locating, setLocating] = useState(false)
+  const [newRequestImages, setNewRequestImages] = useState([])
+  const [imageUploadError, setImageUploadError] = useState('')
+  const [createUploadProgress, setCreateUploadProgress] = useState(null)
+  const [lightboxImage, setLightboxImage] = useState(null)
+  const createImageInputRef = useRef(null)
 
   const showToast = useCallback((message, type = 'success') => {
     setToast({ message, type })
@@ -461,12 +475,63 @@ export default function Requests() {
 
   const openForm = () => {
     setError('')
+    setImageUploadError('')
     setSubmitted(false)
+    newRequestImages.forEach((img) => {
+      if (img.previewUrl) URL.revokeObjectURL(img.previewUrl)
+    })
+    setNewRequestImages([])
+    setCreateUploadProgress(null)
     setForm({
       ...EMPTY_FORM,
       barangay: userBarangay || '',
     })
     setShowForm(true)
+  }
+
+  const handleCreateImageSelect = (e) => {
+    setImageUploadError('')
+    const files = Array.from(e.target.files || [])
+    if (files.length === 0) return
+
+    const added = []
+    const errs = []
+    for (const file of files) {
+      const isImg =
+        (file.type || '').startsWith('image/') || /\.(jpe?g|png)$/i.test(file.name || '')
+      if (!isImg) {
+        errs.push(`"${file.name}" is not a valid image (use JPG, JPEG, or PNG).`)
+        continue
+      }
+      const err = validateEvidenceFile(file)
+      if (err) {
+        errs.push(err)
+        continue
+      }
+      added.push({
+        id: `newimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        description: '',
+      })
+    }
+    if (errs.length > 0) setImageUploadError(errs.join(' '))
+    if (added.length > 0) setNewRequestImages((prev) => [...prev, ...added])
+    if (createImageInputRef.current) createImageInputRef.current.value = ''
+  }
+
+  const handleRemoveCreateImage = (id) => {
+    setNewRequestImages((prev) => {
+      const target = prev.find((img) => img.id === id)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((img) => img.id !== id)
+    })
+  }
+
+  const handleCreateImageCaption = (id, value) => {
+    setNewRequestImages((prev) =>
+      prev.map((img) => (img.id === id ? { ...img, description: value } : img))
+    )
   }
 
   const togglePrimaryNeed = (opt) => {
@@ -669,6 +734,25 @@ export default function Requests() {
     setSaving(true)
     setError('')
     try {
+      const preGeneratedDocId = doc(collection(db, 'reliefRequests')).id
+      const uploadedImages = []
+
+      if (newRequestImages.length > 0) {
+        for (let i = 0; i < newRequestImages.length; i++) {
+          const item = newRequestImages[i]
+          setCreateUploadProgress({ current: i + 1, total: newRequestImages.length, pct: 0 })
+          const uploaded = await uploadEvidenceFile(
+            preGeneratedDocId,
+            item.file,
+            item.description,
+            currentActor,
+            (pct) => setCreateUploadProgress({ current: i + 1, total: newRequestImages.length, pct })
+          )
+          uploadedImages.push(uploaded)
+        }
+      }
+      setCreateUploadProgress(null)
+
       const created = await createReliefRequest(
         {
           disasterType: form.disasterType || 'Typhoon',
@@ -695,11 +779,17 @@ export default function Requests() {
           repOccupation: form.repOccupation,
           repMonthlyIncome: form.repMonthlyIncome,
           familyMembersList: form.familyMembersList,
+          evidenceFiles: uploadedImages,
+          preGeneratedDocId,
           lat: form.lat,
           lng: form.lng,
         },
         user
       )
+      newRequestImages.forEach((img) => {
+        if (img.previewUrl) URL.revokeObjectURL(img.previewUrl)
+      })
+      setNewRequestImages([])
       setForm(EMPTY_FORM)
       setShowForm(false)
       showToast(
@@ -709,6 +799,7 @@ export default function Requests() {
       setError(err.message || 'Failed to create request.')
     } finally {
       setSaving(false)
+      setCreateUploadProgress(null)
     }
   }
 
@@ -1267,34 +1358,74 @@ export default function Requests() {
                     Uploaded Evidence ({liveDetailRequest.evidenceFiles.length})
                   </div>
                   <div className="brgy-detail-evidence-grid">
-                    {liveDetailRequest.evidenceFiles.map((ev) => (
-                      <a
-                        key={ev.id}
-                        href={ev.downloadUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="brgy-detail-evidence-card"
-                      >
-                        {ev.isImage ? (
-                          <img src={ev.downloadUrl} alt={ev.fileName} className="brgy-detail-ev-img" />
-                        ) : (
+                    {liveDetailRequest.evidenceFiles.map((ev) =>
+                      ev.isImage ? (
+                        <div
+                          key={ev.id}
+                          className="brgy-detail-evidence-card is-clickable"
+                          onClick={() =>
+                            setLightboxImage({
+                              url: ev.downloadUrl,
+                              name: ev.fileName,
+                              description: ev.description || '',
+                            })
+                          }
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setLightboxImage({
+                                url: ev.downloadUrl,
+                                name: ev.fileName,
+                                description: ev.description || '',
+                              })
+                            }
+                          }}
+                          title="Click to view full image"
+                        >
+                          <div className="brgy-detail-ev-img-wrap">
+                            <img src={ev.downloadUrl} alt={ev.fileName} className="brgy-detail-ev-img" />
+                            <span className="brgy-detail-ev-zoom">
+                              <ZoomIn size={14} /> View
+                            </span>
+                          </div>
+                          <div className="brgy-detail-ev-info">
+                            <div className="brgy-detail-ev-name">
+                              <span>{ev.fileName}</span>
+                              <Eye size={12} />
+                            </div>
+                            {ev.description && <p className="brgy-detail-ev-desc">{ev.description}</p>}
+                            <span className="brgy-detail-ev-meta">
+                              {formatFileSize(ev.size)} • {ev.uploadedByName || 'Barangay'}
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <a
+                          key={ev.id}
+                          href={ev.downloadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="brgy-detail-evidence-card"
+                        >
                           <div className="brgy-detail-ev-pdf">
                             <FileText size={24} />
                             <span>PDF Document</span>
                           </div>
-                        )}
-                        <div className="brgy-detail-ev-info">
-                          <div className="brgy-detail-ev-name">
-                            <span>{ev.fileName}</span>
-                            <ExternalLink size={11} />
+                          <div className="brgy-detail-ev-info">
+                            <div className="brgy-detail-ev-name">
+                              <span>{ev.fileName}</span>
+                              <ExternalLink size={11} />
+                            </div>
+                            {ev.description && <p className="brgy-detail-ev-desc">{ev.description}</p>}
+                            <span className="brgy-detail-ev-meta">
+                              {formatFileSize(ev.size)} • {ev.uploadedByName || 'Barangay'}
+                            </span>
                           </div>
-                          {ev.description && <p className="brgy-detail-ev-desc">{ev.description}</p>}
-                          <span className="brgy-detail-ev-meta">
-                            {formatFileSize(ev.size)} • {ev.uploadedByName || 'Barangay'}
-                          </span>
-                        </div>
-                      </a>
-                    ))}
+                        </a>
+                      )
+                    )}
                   </div>
                 </div>
               )}
@@ -1500,6 +1631,134 @@ export default function Requests() {
             </div>
             <form onSubmit={handleCreate}>
               {error && <div className="requests-error" style={{ marginBottom: '16px' }}>{error}</div>}
+
+              {/* Upload Image Section (Above Disaster Incident) */}
+              <div className="brgy-create-upload-box">
+                <div className="brgy-create-upload-header">
+                  <div className="brgy-create-upload-title">
+                    <ImageIcon size={16} className="text-bright-blue" />
+                    <span>Upload Image (Household / Damage Photo)</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="brgy-upload-trigger-btn"
+                    onClick={() => createImageInputRef.current?.click()}
+                    disabled={saving}
+                  >
+                    <Upload size={14} />
+                    <span>{newRequestImages.length > 0 ? 'Add More Photos' : 'Upload Image'}</span>
+                  </button>
+                  <input
+                    ref={createImageInputRef}
+                    type="file"
+                    multiple
+                    accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                    onChange={handleCreateImageSelect}
+                    style={{ display: 'none' }}
+                  />
+                </div>
+
+                {imageUploadError && (
+                  <div className="brgy-file-error" style={{ marginTop: 8, marginBottom: 0 }}>
+                    <AlertTriangle size={14} />
+                    <span>{imageUploadError}</span>
+                  </div>
+                )}
+
+                {newRequestImages.length > 0 ? (
+                  <div className="brgy-create-img-grid">
+                    {newRequestImages.map((img) => (
+                      <div key={img.id} className="brgy-create-img-card">
+                        <div
+                          className="brgy-create-img-thumb-wrap"
+                          onClick={() =>
+                            setLightboxImage({
+                              url: img.previewUrl,
+                              name: img.file.name,
+                              description: img.description,
+                            })
+                          }
+                          title="Click to view full image"
+                        >
+                          <img src={img.previewUrl} alt={img.file.name} />
+                          <span className="brgy-create-img-view-badge">
+                            <ZoomIn size={13} /> View
+                          </span>
+                        </div>
+                        <div className="brgy-create-img-footer">
+                          <input
+                            type="text"
+                            className="brgy-evidence-desc-input"
+                            value={img.description}
+                            onChange={(e) => handleCreateImageCaption(img.id, e.target.value)}
+                            placeholder="Photo caption (optional)..."
+                            disabled={saving}
+                          />
+                          <div className="brgy-create-img-actions">
+                            <button
+                              type="button"
+                              className="brgy-action-btn view"
+                              onClick={() =>
+                                setLightboxImage({
+                                  url: img.previewUrl,
+                                  name: img.file.name,
+                                  description: img.description,
+                                })
+                              }
+                            >
+                              <Eye size={12} />
+                              <span>View</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="brgy-evidence-remove"
+                              onClick={() => handleRemoveCreateImage(img.id)}
+                              disabled={saving}
+                              title="Remove image"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    className="brgy-create-upload-drop"
+                    onClick={() => !saving && createImageInputRef.current?.click()}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && !saving) {
+                        e.preventDefault()
+                        createImageInputRef.current?.click()
+                      }
+                    }}
+                  >
+                    <Upload size={18} className="text-bright-blue" />
+                    <span>Click to upload photos of the affected house or calamity area (JPG, PNG — max 10 MB)</span>
+                  </div>
+                )}
+
+                {createUploadProgress && (
+                  <div className="brgy-upload-progress">
+                    <div className="brgy-upload-progress-text">
+                      <Loader2 size={14} className="spin-icon" />
+                      <span>
+                        Uploading image {createUploadProgress.current} of {createUploadProgress.total} ({createUploadProgress.pct}%)...
+                      </span>
+                    </div>
+                    <div className="brgy-upload-bar">
+                      <div
+                        className="brgy-upload-bar-fill"
+                        style={{ width: `${createUploadProgress.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Disaster Incident Type */}
               <div className="requests-form-field" style={{ marginBottom: '16px' }}>
                 <label htmlFor="rr-disaster-type">Disaster Incident (Type of Calamity)</label>
@@ -2282,6 +2541,43 @@ export default function Requests() {
             setDetailRequest(dup)
           }}
         />
+      )}
+      {lightboxImage && (
+        <div className="brgy-lightbox-overlay" onClick={() => setLightboxImage(null)}>
+          <div className="brgy-lightbox-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="brgy-lightbox-header">
+              <div className="brgy-lightbox-title">
+                <ImageIcon size={17} />
+                <span>{lightboxImage.name || 'Uploaded Image'}</span>
+              </div>
+              <div className="brgy-lightbox-actions">
+                <a
+                  href={lightboxImage.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="brgy-action-btn view"
+                >
+                  <ExternalLink size={13} />
+                  <span>Open Original</span>
+                </a>
+                <button
+                  type="button"
+                  className="requests-detail-close"
+                  onClick={() => setLightboxImage(null)}
+                  aria-label="Close image viewer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="brgy-lightbox-body">
+              <img src={lightboxImage.url} alt={lightboxImage.name || 'Uploaded evidence'} />
+            </div>
+            {lightboxImage.description && (
+              <div className="brgy-lightbox-caption">{lightboxImage.description}</div>
+            )}
+          </div>
+        </div>
       )}
     </DashboardLayout>
   )

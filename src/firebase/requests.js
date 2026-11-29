@@ -1,6 +1,7 @@
 import {
   collection,
   addDoc,
+  setDoc,
   getDocs,
   updateDoc,
   deleteDoc,
@@ -186,6 +187,8 @@ export async function createReliefRequest(
     repOccupation,
     repMonthlyIncome,
     familyMembersList,
+    evidenceFiles,
+    preGeneratedDocId,
     lat,
     lng,
   },
@@ -286,7 +289,7 @@ export async function createReliefRequest(
     categories: {},
     status: 'pending',
     correctionRemarks: [],
-    evidenceFiles: [],
+    evidenceFiles: Array.isArray(evidenceFiles) ? evidenceFiles : [],
     activityHistory: [
       {
         id: `hist_${Date.now()}`,
@@ -297,7 +300,15 @@ export async function createReliefRequest(
         actorEmail: user.email || '',
         remarks: 'Initial household relief request submitted.',
         changes: [],
-        evidenceAdded: [],
+        evidenceAdded: Array.isArray(evidenceFiles)
+          ? evidenceFiles.map((ev) => ({
+              id: ev.id,
+              fileName: ev.fileName,
+              description: ev.description || '',
+              isImage: !!ev.isImage,
+              downloadUrl: ev.downloadUrl || '',
+            }))
+          : [],
         status: 'pending',
       },
     ],
@@ -327,12 +338,20 @@ export async function createReliefRequest(
   data.matchedHighRiskArea = evaluation.matchedHighRiskArea
   data.assessedAt = serverTimestamp()
 
-  const ref = await addDoc(collection(db, COLLECTION), data)
+  let docId
+  if (preGeneratedDocId) {
+    const preRef = doc(db, COLLECTION, preGeneratedDocId)
+    await setDoc(preRef, data)
+    docId = preRef.id
+  } else {
+    const ref = await addDoc(collection(db, COLLECTION), data)
+    docId = ref.id
+  }
 
   // Automatic High-Risk Notification (deduplicated by request docId)
   if (evaluation.priorityLevel === 'HIGH-RISK') {
     try {
-      await ensureHighRiskNotification({ ...data, docId: ref.id }, evaluation)
+      await ensureHighRiskNotification({ ...data, docId }, evaluation)
     } catch (notifErr) {
       console.error('Failed to generate high-risk notification:', notifErr)
     }
@@ -367,7 +386,7 @@ export async function createReliefRequest(
   } catch (syncErr) {
     console.error('Failed to auto-sync family to Beneficiaries:', syncErr)
   }
-  return { docId: ref.id, requestId, evaluation }
+  return { docId, requestId, evaluation }
 }
 
 /**
