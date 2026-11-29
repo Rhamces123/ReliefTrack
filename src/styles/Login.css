@@ -243,6 +243,89 @@ body:has(.login-split-page) #root {
   cursor: not-allowed;
 }
 
+.login-input.input-error {
+  border-color: #DC2626 !important;
+  background: #FEF2F2 !important;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.12) !important;
+}
+
+.login-input.input-success {
+  border-color: #16A34A !important;
+  background: #F0FDF4 !important;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.12) !important;
+}
+
+.login-field-info,
+.login-field-error,
+.login-field-success {
+  font-size: 11px;
+  font-weight: 500;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.3;
+}
+
+.login-field-info {
+  color: #1678D0;
+}
+
+.login-field-error {
+  color: #DC2626;
+}
+
+.login-field-success {
+  color: #16A34A;
+}
+
+/* Password Rules Box in ReliefTrack Light/Blue Theme */
+.login-password-rules {
+  margin-top: 6px;
+  padding: 7px 10px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  font-size: 10.5px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px 8px;
+  text-align: left;
+}
+
+.login-password-rules-header {
+  grid-column: 1 / -1;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: #64748B;
+  margin-bottom: 2px;
+}
+
+.login-rule-item {
+  color: #94A3B8;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  transition: color 0.2s ease, font-weight 0.2s ease;
+  line-height: 1.25;
+  font-size: 10.5px;
+}
+
+.login-rule-item.valid {
+  color: #16A34A;
+  font-weight: 600;
+}
+
+.login-rule-icon {
+  font-size: 11px;
+  font-weight: 700;
+  width: 12px;
+  display: inline-block;
+  text-align: center;
+}
+
 /* Password Toggle */
 .login-eye-btn {
   position: absolute;
@@ -734,4 +817,129 @@ body:has(.login-split-page) #root {
     padding: 11px 14px;
     font-size: 13.5px;
   }
+}
+
+/* =========================================================
+   REGISTRATION SUCCESS MODAL & SIGN UP SPACING
+   ========================================================= */
+.login-success-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 61, 104, 0.65);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 1000;
+  animation: loginFadeUp 0.3s ease;
+}
+
+.login-success-card {
+  background: #FFFFFF;
+  border-radius: 20px;
+  padding: 32px 28px;
+  width: 100%;
+  max-width: 400px;
+  text-align: center;
+  box-shadow: 0 20px 50px rgba(16, 61, 104, 0.25);
+  border: 1px solid #E2E8F0;
+  box-sizing: border-box;
+}
+
+.login-success-icon-badge {
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: #DCFCE7;
+  color: #16A34A;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 16px;
+  box-shadow: 0 4px 14px rgba(22, 163, 74, 0.2);
+}
+
+.login-success-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: #103D68;
+  margin: 0 0 8px 0;
+}
+
+.login-success-desc {
+  font-size: 13.5px;
+  color: #64748B;
+  line-height: 1.5;
+  margin: 0 0 22px 0;
+}
+
+.login-success-email {
+  color: #1678D0;
+  font-weight: 600;
+}
+
+.login-success-btn {
+  width: 100%;
+  padding: 12px 18px;
+  background: linear-gradient(135deg, #1678D0 0%, #103D68 100%);
+  color: #FFFFFF;
+  border: none;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.2s ease;
+  box-shadow: 0 4px 14px rgba(22, 120, 208, 0.3);
+}
+
+.login-success-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(22, 120, 208, 0.4);
+}
+
+/* Sign Up specific spacing adjustments */
+.signup-form-section {
+  padding: 22px 36px 16px;
+  overflow-y: auto;
+}
+
+.signup-form-section::-webkit-scrollbar {
+  width: 4px;
+}
+
+.signup-form-section::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.signup-form-section::-webkit-scrollbar-thumb {
+  background: rgba(16, 61, 104, 0.15);
+  border-radius: 4px;
+}
+
+.signup-form-section .login-heading-group {
+  margin-bottom: 12px;
+}
+
+.signup-form-section .login-field-group {
+  margin-bottom: 9px;
+}
+
+.signup-form-section .login-input {
+  padding: 8.5px 14px 8.5px 38px;
+}
+
+.signup-form-section .login-submit-button {
+  margin-top: 4px;
+  padding: 11px 16px;
+}
+
+.signup-form-section .login-signup-prompt {
+  margin-top: 9px;
+}
+
+.signup-form-section .login-form-footer {
+  margin-top: 10px;
+  padding-top: 6px;
 }
