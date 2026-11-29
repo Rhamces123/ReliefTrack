@@ -70,19 +70,6 @@ export default function Login() {
             ========================================================= */}
         <section className="login-form-section" aria-label="Login Form">
           <div className="login-form-inner">
-            {/* Form Brand Header */}
-            <div className="login-brand-header">
-              <img
-                src={nagaLogo}
-                alt="ReliefTrack Logo"
-                className="login-brand-header-logo"
-              />
-              <div className="login-brand-header-text">
-                <span className="login-brand-header-title">ReliefTrack</span>
-                <span className="login-brand-header-sub">Community Portal</span>
-              </div>
-            </div>
-
             {/* Welcome Headings */}
             <div className="login-heading-group">
               <h1 className="login-welcome-title">Welcome Back!</h1>
