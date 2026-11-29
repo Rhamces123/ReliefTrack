@@ -3,6 +3,7 @@ import { getAnalytics, isSupported } from 'firebase/analytics'
 import { getAuth } from 'firebase/auth'
 import { getFirestore } from 'firebase/firestore'
 import { getFunctions } from 'firebase/functions'
+import { getStorage } from 'firebase/storage'
 
 const firebaseConfig = {
   apiKey: 'AIzaSyAJsrz79MRt5jziHV59VwohtX7sM8cnQaI',
@@ -21,6 +22,7 @@ export const auth = getAuth(app)
 
 export const db = getFirestore(app)
 export const functions = getFunctions(app, 'asia-southeast1')
+export const storage = getStorage(app)
 
 let analytics = null
 isSupported().then((supported) => {

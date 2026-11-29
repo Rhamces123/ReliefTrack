@@ -1,0 +1,21 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /reliefEvidence/{requestId}/{fileName} {
+      // Authenticated Barangay officials and Admins can view evidence
+      allow read: if request.auth != null;
+
+      // Authenticated users can upload JPG, JPEG, PNG, or PDF up to 10 MB
+      allow create, update: if request.auth != null
+        && request.resource.size <= 10 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/jpeg') ||
+          request.resource.contentType.matches('image/png') ||
+          request.resource.contentType == 'application/pdf'
+        );
+
+      allow delete: if request.auth != null;
+    }
+  }
+}

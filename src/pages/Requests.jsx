@@ -7,12 +7,28 @@ import {
   subscribeReliefRequests,
   updateReliefRequestStatus,
   deleteReliefRequest,
+  resolveUserBarangay,
   REQUEST_STATUSES,
 } from '../firebase/requests'
-import { DISASTER_TYPES } from '../firebase/incidents'
+import { subscribeHighRiskAreas } from '../firebase/highRiskAreas'
+import { subscribePriorityCriteria } from '../firebase/priorityCriteria'
+import { DISASTER_TYPES, NAGA_BARANGAYS_LIST as ALL_NAGA_BARANGAYS } from '../firebase/incidents'
+import { formatFileSize } from '../firebase/evidence'
+import {
+  DEFAULT_PRIORITY_CRITERIA,
+  evaluateRequestPriority,
+  extractBarangay,
+  extractPurokSitio,
+  getDamageClassification,
+  normalizeHouseholdNumber,
+  getRequestOperationKey,
+  sortRequestsByPriority,
+} from '../utils/priorityEngine'
 import DashboardLayout from '../components/DashboardLayout'
 import LocationAutocomplete from '../components/LocationAutocomplete'
 import RequestMiniMap from '../components/RequestMiniMap'
+import EditRequestModal from '../components/barangay/EditRequestModal'
+import RequestHistoryTimeline from '../components/barangay/RequestHistoryTimeline'
 import {
   formatRequestDate,
   getStatusLabel,
@@ -28,7 +44,6 @@ import {
   Hourglass,
   Search,
   CheckCircle2,
-  XCircle,
   X,
   MapPin,
   Trash2,
@@ -39,13 +54,23 @@ import {
   ChevronLeft,
   ChevronRight,
   AlertTriangle,
+  Edit3,
+  Eye,
+  ShieldAlert,
+  ShieldCheck,
+  FileText,
+  ExternalLink,
+  Paperclip,
+  MessageSquare,
 } from 'lucide-react'
 
 const STATUS_FILTERS = [
   { id: 'all', label: 'All' },
   { id: 'pending', label: 'Pending' },
+  { id: 'approved', label: 'Approved' },
   { id: 'in-progress', label: 'In Progress' },
   { id: 'completed', label: 'Completed' },
+  { id: 'rejected', label: 'Rejected' },
 ]
 
 const CATEGORY_META = {
@@ -110,7 +135,6 @@ const HOUSE_OWNERSHIP_OPTIONS = [
 ]
 
 const SHELTER_DAMAGE_OPTIONS = [
-  { id: 'none', label: 'Not Damaged / Intact' },
   { id: 'partially-damaged', label: 'Partially Damaged' },
   { id: 'totally-damaged', label: 'Totally Damaged' },
 ]
@@ -152,6 +176,7 @@ const EMPTY_FORM = {
   requesterName: '',
   contactNumber: '',
   barangay: '',
+  purokSitio: '',
   location: '',
   lat: null,
   lng: null,
@@ -159,7 +184,7 @@ const EMPTY_FORM = {
   hasEvacuationCenter: false,
   is4PsBeneficiary: false,
   houseOwnership: 'owner',
-  shelterDamage: 'none',
+  shelterDamage: 'partially-damaged',
   householdNumber: '',
   description: '',
   primaryNeed: '',
@@ -191,9 +216,13 @@ export default function Requests() {
   const navigate = useNavigate()
   const [profile, setProfile] = useState(null)
   const [requests, setRequests] = useState([])
+  const [highRiskAreas, setHighRiskAreas] = useState([])
+  const [priorityCriteria, setPriorityCriteria] = useState(DEFAULT_PRIORITY_CRITERIA)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [toast, setToast] = useState(null)
   const [statusFilter, setStatusFilter] = useState('all')
+  const [priorityFilter, setPriorityFilter] = useState('all')
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [showForm, setShowForm] = useState(() => Boolean(location.state?.openForm))
@@ -202,7 +231,13 @@ export default function Requests() {
   const [saving, setSaving] = useState(false)
   const [updatingId, setUpdatingId] = useState(null)
   const [detailRequest, setDetailRequest] = useState(null)
+  const [editingRequest, setEditingRequest] = useState(null)
   const [locating, setLocating] = useState(false)
+
+  const showToast = useCallback((message, type = 'success') => {
+    setToast({ message, type })
+    setTimeout(() => setToast(null), 4500)
+  }, [])
 
   const detectLocation = () => {
     if (!navigator.geolocation) return
@@ -237,6 +272,22 @@ export default function Requests() {
     profile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'User'
   const email = profile?.email || user?.email || ''
   const isAdmin = profile?.role === 'Admin'
+  const userBarangay = useMemo(
+    () => resolveUserBarangay({ barangay: profile?.barangay, location: profile?.location }),
+    [profile?.barangay, profile?.location]
+  )
+
+  const currentActor = useMemo(
+    () => ({
+      uid: user?.uid,
+      email: user?.email,
+      displayName,
+      role: profile?.role || 'Member',
+      barangay: profile?.barangay || userBarangay,
+      location: profile?.location || '',
+    }),
+    [user?.uid, user?.email, displayName, profile?.role, profile?.barangay, profile?.location, userBarangay]
+  )
 
   useEffect(() => {
     if (!user?.uid) return
@@ -255,10 +306,51 @@ export default function Requests() {
         setError(err.message || 'Failed to load relief requests from Firestore.')
         setLoading(false)
       },
-      { uid: user.uid, role: profile?.role }
+      {
+        uid: user.uid,
+        role: profile?.role,
+        barangay: profile?.barangay,
+        location: profile?.location,
+      }
     )
-    return unsubscribe
-  }, [user?.uid, profile?.role])
+    const unsubAreas = subscribeHighRiskAreas(
+      (data) => setHighRiskAreas(data),
+      () => {}
+    )
+    const unsubCriteria = subscribePriorityCriteria(
+      (data) => setPriorityCriteria(data),
+      () => {}
+    )
+    return () => {
+      unsubscribe()
+      unsubAreas()
+      unsubCriteria()
+    }
+  }, [user?.uid, profile?.role, profile?.barangay, profile?.location])
+
+  // Enrich every request with automatic High-Risk / Low-Risk classification from Admin's High-Risk Areas
+  const evaluatedRequests = useMemo(() => {
+    const enriched = requests.map((req) => {
+      const evaluation = evaluateRequestPriority(req, highRiskAreas, priorityCriteria)
+      return {
+        ...req,
+        barangayResolved: extractBarangay(req),
+        purokSitioResolved: extractPurokSitio(req),
+        damageInfo: getDamageClassification(req.shelterDamage),
+        priorityLevel: evaluation.priorityLevel,
+        priorityScore: evaluation.priorityScore,
+        priorityReasons: evaluation.priorityReasons,
+        matchedHighRiskArea: evaluation.matchedHighRiskArea,
+      }
+    })
+    return sortRequestsByPriority(enriched)
+  }, [requests, highRiskAreas, priorityCriteria])
+
+  // Keep open detail panel synced with live Firestore updates
+  const liveDetailRequest = useMemo(() => {
+    if (!detailRequest) return null
+    return evaluatedRequests.find((r) => r.docId === detailRequest.docId) || detailRequest
+  }, [detailRequest, evaluatedRequests])
 
   useEffect(() => {
     if (location.state?.openForm) {
@@ -267,8 +359,9 @@ export default function Requests() {
   }, [location.state?.openForm])
 
   const filtered = useMemo(() => {
-    let result = requests
+    let result = evaluatedRequests
     if (statusFilter !== 'all') result = result.filter((r) => r.status === statusFilter)
+    if (priorityFilter !== 'all') result = result.filter((r) => r.priorityLevel === priorityFilter)
     if (categoryFilter !== 'all') {
       result = result.filter((r) => r.categories && r.categories[categoryFilter] && (r.categories[categoryFilter].count || r.categories[categoryFilter].needs))
     }
@@ -277,20 +370,18 @@ export default function Requests() {
       result = result.filter((r) =>
         (r.requesterName || '').toLowerCase().includes(q) ||
         (r.location || '').toLowerCase().includes(q) ||
+        (r.barangayResolved || '').toLowerCase().includes(q) ||
+        (r.purokSitioResolved || '').toLowerCase().includes(q) ||
         (r.householdNumber || '').toLowerCase().includes(q) ||
         (r.requestId || '').toLowerCase().includes(q)
       )
     }
     return result
-  }, [requests, statusFilter, categoryFilter, search])
+  }, [evaluatedRequests, statusFilter, priorityFilter, categoryFilter, search])
 
   // Pagination for Relief Requests (5 items per page)
   const [currentPage, setCurrentPage] = useState(1)
   const PAGE_SIZE = 5
-
-  useEffect(() => {
-    setCurrentPage(1)
-  }, [statusFilter, categoryFilter, search])
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const safePage = Math.min(Math.max(1, currentPage), totalPages)
@@ -371,7 +462,10 @@ export default function Requests() {
   const openForm = () => {
     setError('')
     setSubmitted(false)
-    setForm(EMPTY_FORM)
+    setForm({
+      ...EMPTY_FORM,
+      barangay: userBarangay || '',
+    })
     setShowForm(true)
   }
 
@@ -458,14 +552,36 @@ export default function Requests() {
     ? form.primaryNeeds
     : (form.primaryNeed ? [form.primaryNeed] : [])
 
-  const normHH = (form.householdNumber || '').trim().toLowerCase()
+  const normHH = normalizeHouseholdNumber(form.householdNumber)
+  const activeOpId = priorityCriteria?.activeReliefOperationId || 'OP-DEFAULT'
   const duplicateRequest = useMemo(() => {
     if (!normHH) return null
-    return requests.find((r) => {
-      const existingHH = (r.householdNumber || '').trim().toLowerCase()
-      return existingHH && existingHH === normHH
+    return evaluatedRequests.find((r) => {
+      if (r.status === 'rejected') return false
+      const existingHH = normalizeHouseholdNumber(r.householdNumber)
+      if (!existingHH || existingHH !== normHH) return false
+      return getRequestOperationKey(r, activeOpId) === activeOpId
     })
-  }, [normHH, requests])
+  }, [normHH, evaluatedRequests, activeOpId])
+
+  // Live automatic priority preview for the new request form (read-only)
+  const formPriorityPreview = useMemo(() => {
+    if (!form.barangay && !form.location) return null
+    return evaluateRequestPriority(
+      {
+        barangay: form.barangay || detectBarangayFromText(form.location),
+        purokSitio: form.purokSitio,
+        location: form.location,
+        shelterDamage: form.shelterDamage,
+        houseOwnership: form.houseOwnership,
+        familyMembers: Number(form.familyMembers) || 0,
+        is4PsBeneficiary: form.is4PsBeneficiary,
+        categories: form.categories,
+      },
+      highRiskAreas,
+      priorityCriteria
+    )
+  }, [form, highRiskAreas, priorityCriteria])
 
   const nameInvalid = submitted && !form.requesterName.trim()
   const familyInvalid = submitted && (!form.familyMembers || Number(form.familyMembers) <= 0)
@@ -493,7 +609,7 @@ export default function Requests() {
 
     if (duplicateRequest) {
       setError(
-        `Household Number "${form.householdNumber}" already has an active relief request (${duplicateRequest.requestId}). An admin must delete their previous request first before they can request again.`
+        `Household Number "${form.householdNumber}" already has an active relief request (${duplicateRequest.requestId}) in the current relief operation. View or edit the existing request instead of creating a duplicate.`
       )
       return
     }
@@ -553,11 +669,12 @@ export default function Requests() {
     setSaving(true)
     setError('')
     try {
-      await createReliefRequest(
+      const created = await createReliefRequest(
         {
           disasterType: form.disasterType || 'Typhoon',
           location: form.location,
-          barangay: detectBarangayFromText(form.location),
+          barangay: form.barangay || detectBarangayFromText(form.location) || userBarangay,
+          purokSitio: form.purokSitio,
           contactNumber: form.contactNumber,
           is4PsBeneficiary: form.is4PsBeneficiary,
           houseOwnership: form.houseOwnership,
@@ -585,6 +702,9 @@ export default function Requests() {
       )
       setForm(EMPTY_FORM)
       setShowForm(false)
+      showToast(
+        `Request ${created.requestId} submitted (${created.evaluation?.priorityLevel === 'HIGH-RISK' ? 'HIGH-RISK PRIORITY' : 'LOW-RISK PRIORITY'}).`
+      )
     } catch (err) {
       setError(err.message || 'Failed to create request.')
     } finally {
@@ -636,10 +756,29 @@ export default function Requests() {
 
   return (
     <DashboardLayout title="Requests" userLabel={displayName} userEmail={email}>
+      {toast && (
+        <div className={`brgy-toast ${toast.type}`}>
+          {toast.type === 'error' ? <AlertTriangle size={17} /> : <CheckCircle2 size={17} />}
+          <span>{toast.message}</span>
+        </div>
+      )}
+
       <div className="requests-header">
         <div className="requests-header-text">
-          <h2>Relief Requests</h2>
-          <p>Create, manage, and monitor community relief aid requests across City of Naga.</p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h2>Barangay Relief Requests</h2>
+            {userBarangay && !isAdmin && (
+              <span className="brgy-scope-pill">
+                <MapPin size={13} />
+                <span>Brgy. {userBarangay}</span>
+              </span>
+            )}
+          </div>
+          <p>
+            {userBarangay && !isAdmin
+              ? `Manage, edit, and track household relief requests submitted for Barangay ${userBarangay}.`
+              : 'Create, manage, edit, and monitor community relief aid requests across City of Naga.'}
+          </p>
         </div>
         <button type="button" className="requests-btn-primary" onClick={openForm}>
           <Plus size={18} />
@@ -712,6 +851,23 @@ export default function Requests() {
             </button>
           ))}
           <span className="requests-filter-divider" />
+          {[
+            { id: 'all', label: 'All Priorities' },
+            { id: 'HIGH-RISK', label: 'High-Risk' },
+            { id: 'LOW-RISK', label: 'Low-Risk' },
+          ].map((pf) => (
+            <button
+              key={pf.id}
+              type="button"
+              className={`requests-filter-tab ${priorityFilter === pf.id ? 'active' : ''} ${
+                pf.id === 'HIGH-RISK' ? 'filter-high-risk' : ''
+              }`}
+              onClick={() => setPriorityFilter(pf.id)}
+            >
+              {pf.label}
+            </button>
+          ))}
+          <span className="requests-filter-divider" />
           {Object.entries(CATEGORY_META).map(([key, meta]) => {
             const Icon = meta.icon
             return (
@@ -734,7 +890,7 @@ export default function Requests() {
           <input
             type="text"
             className="requests-search-input"
-            placeholder="Search by name or location..."
+            placeholder="Search by Household #, requestor name, purok..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -757,99 +913,125 @@ export default function Requests() {
         ) : (
           <>
             <div className="requests-table-wrapper">
-              <table className="dashboard-table">
+              <table className="dashboard-table brgy-requests-table">
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Name</th>
-                    <th>Location</th>
-                    <th>Family</th>
-                    <th>Evac Center</th>
-                    <th>Status</th>
-                    <th>Date</th>
+                    <th>Household #</th>
+                    <th>Requestor Name</th>
+                    <th>Household Address</th>
+                    <th>Purok / Sitio</th>
+                    <th>Damage Classification</th>
+                    <th>Priority Level</th>
+                    <th>Date Submitted</th>
+                    <th>Request Status</th>
+                    <th>Last Updated</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {paginatedRequests.map((row) => (
-                    <tr
-                      key={row.docId}
-                      className="requests-row-clickable"
-                      onClick={() => setDetailRequest(row)}
-                    >
-                      <td className="requests-id-cell">
-                        <div>{row.requestId}</div>
-                        {row.disasterType && (
+                  {paginatedRequests.map((row) => {
+                    const isHighRisk = row.priorityLevel === 'HIGH-RISK'
+                    const canEdit = row.status !== 'completed'
+                    const evCount = Array.isArray(row.evidenceFiles) ? row.evidenceFiles.length : 0
+                    return (
+                      <tr
+                        key={row.docId}
+                        className={`requests-row-clickable ${isHighRisk ? 'brgy-row-high-risk' : ''}`}
+                        onClick={() => setDetailRequest(row)}
+                      >
+                        <td className="requests-id-cell">
+                          <div style={{ fontWeight: 700, color: '#123B66' }}>
+                            {row.householdNumber || '—'}
+                          </div>
+                          <span className="requests-table-hh" title="Request ID">
+                            {row.requestId}
+                          </span>
+                          {evCount > 0 && (
+                            <span className="brgy-ev-count-tag" title="Uploaded Evidence Files">
+                              <Paperclip size={10} /> {evCount}
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          <span className="requests-name-cell">{row.requesterName || '—'}</span>
+                        </td>
+                        <td className="requests-loc-cell" title={row.location}>
+                          {row.location || (row.barangayResolved !== '—' ? `Brgy. ${row.barangayResolved}` : '—')}
+                        </td>
+                        <td>{row.purokSitioResolved}</td>
+                        <td>
+                          <span className={`brgy-damage-badge ${row.damageInfo.badgeClass}`}>
+                            {row.damageInfo.code === 'none' ? 'Legacy / Unspecified' : row.damageInfo.label}
+                          </span>
+                        </td>
+                        <td>
                           <span
-                            className="requests-table-hh"
-                            style={{
-                              background: '#eff6ff',
-                              color: '#1d4ed8',
-                              borderColor: '#bfdbfe',
-                              fontWeight: 600,
-                            }}
-                            title="Disaster Incident"
+                            className={`brgy-prio-badge ${isHighRisk ? 'high-risk' : 'low-risk'}`}
+                            title={row.priorityReasons?.[0] || ''}
                           >
-                            {row.disasterType}
+                            {isHighRisk && <AlertTriangle size={11} />}
+                            <span>{isHighRisk ? 'HIGH-RISK' : 'LOW-RISK'}</span>
                           </span>
-                        )}
-                        {row.householdNumber && (
-                          <span className="requests-table-hh" title="Household Number">
-                            HH: {row.householdNumber}
+                        </td>
+                        <td className="requests-date-cell">{formatRequestDate(row.createdAt)}</td>
+                        <td>
+                          <span className={`dashboard-status ${getStatusClass(row.status)}`}>
+                            {getStatusLabel(row.status)}
                           </span>
-                        )}
-                      </td>
-                      <td><span className="requests-name-cell">{row.requesterName || '—'}</span></td>
-                      <td className="requests-loc-cell">{row.location}</td>
-                      <td>{row.familyMembers || '—'}</td>
-                      <td>
-                        {row.hasEvacuationCenter ? (
-                          <span className="evac-badge active">
-                            <CheckCircle2 size={13} />
-                            <span>Yes</span>
-                          </span>
-                        ) : (
-                          <span className="evac-badge inactive">
-                            <XCircle size={13} />
-                            <span>No</span>
-                          </span>
-                        )}
-                      </td>
-                      <td>
-                        <span className={`dashboard-status ${getStatusClass(row.status)}`}>
-                          {getStatusLabel(row.status)}
-                        </span>
-                      </td>
-                      <td className="requests-date-cell">{formatRequestDate(row.createdAt)}</td>
-                      <td className="requests-actions-cell" onClick={(e) => e.stopPropagation()}>
-                        {isAdmin ? (
-                          <select
-                            className="requests-status-select"
-                            value={row.status}
+                        </td>
+                        <td className="requests-date-cell">
+                          {formatRequestDate(row.updatedAt || row.createdAt)}
+                        </td>
+                        <td className="requests-actions-cell" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="brgy-action-btn view"
+                            onClick={() => setDetailRequest(row)}
+                            title="View Complete Details & History"
+                          >
+                            <Eye size={13} />
+                            <span>View</span>
+                          </button>
+
+                          {canEdit && (
+                            <button
+                              type="button"
+                              className="brgy-action-btn edit"
+                              onClick={() => setEditingRequest(row)}
+                              title="Edit Request, Add Remarks & Upload Evidence"
+                            >
+                              <Edit3 size={13} />
+                              <span>Edit</span>
+                            </button>
+                          )}
+
+                          {isAdmin && (
+                            <select
+                              className="requests-status-select"
+                              value={row.status}
+                              disabled={updatingId === row.docId}
+                              onChange={(e) => handleStatusChange(row.docId, e.target.value)}
+                              aria-label="Update request status"
+                            >
+                              {REQUEST_STATUSES.map((s) => (
+                                <option key={s} value={s}>{getStatusLabel(s)}</option>
+                              ))}
+                            </select>
+                          )}
+
+                          <button
+                            type="button"
+                            className="requests-delete-btn"
                             disabled={updatingId === row.docId}
-                            onChange={(e) => handleStatusChange(row.docId, e.target.value)}
-                            aria-label="Update request status"
+                            onClick={() => handleDelete(row.docId)}
+                            title="Delete request"
                           >
-                            {REQUEST_STATUSES.map((s) => (
-                              <option key={s} value={s}>{getStatusLabel(s)}</option>
-                            ))}
-                          </select>
-                        ) : (
-                          <span className="requests-status-readonly">{getStatusLabel(row.status)}</span>
-                        )}
-                        <button
-                          type="button"
-                          className="requests-delete-btn"
-                          disabled={updatingId === row.docId}
-                          onClick={() => handleDelete(row.docId)}
-                          title="Delete request"
-                        >
-                          <Trash2 size={12} />
-                          <span>Delete</span>
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                            <Trash2 size={12} />
+                          </button>
+                        </td>
+                      </tr>
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
@@ -909,11 +1091,11 @@ export default function Requests() {
         )}
       </div>
 
-      {detailRequest && (
+      {liveDetailRequest && (
         <div className="requests-overlay" onClick={() => setDetailRequest(null)}>
           <aside className="requests-detail-panel" onClick={(e) => e.stopPropagation()}>
             <div className="requests-detail-header">
-              <h3>{detailRequest.requesterName || 'Relief Request Details'}</h3>
+              <h3>{liveDetailRequest.requesterName || 'Relief Request Details'}</h3>
               <button
                 type="button"
                 className="requests-detail-close"
@@ -924,151 +1106,270 @@ export default function Requests() {
               </button>
             </div>
             <div className="requests-detail-body">
+              {/* Automatic Priority Classification Banner */}
+              <div
+                className={`brgy-priority-banner ${
+                  liveDetailRequest.priorityLevel === 'HIGH-RISK' ? 'is-high' : 'is-low'
+                }`}
+                style={{ marginBottom: 14 }}
+              >
+                <div className="brgy-priority-banner-left">
+                  {liveDetailRequest.priorityLevel === 'HIGH-RISK' ? (
+                    <ShieldAlert size={18} className="text-red" />
+                  ) : (
+                    <ShieldCheck size={18} className="text-bright-blue" />
+                  )}
+                  <div>
+                    <div className="brgy-priority-banner-title">
+                      <span
+                        className={`brgy-prio-badge ${
+                          liveDetailRequest.priorityLevel === 'HIGH-RISK' ? 'high-risk' : 'low-risk'
+                        }`}
+                      >
+                        {liveDetailRequest.priorityLevel === 'HIGH-RISK'
+                          ? 'HIGH-RISK PRIORITY'
+                          : 'LOW-RISK PRIORITY'}
+                      </span>
+                      <span className="brgy-prio-readonly-tag">Auto-Classified</span>
+                    </div>
+                    <p className="brgy-priority-banner-desc">
+                      {liveDetailRequest.priorityLevel === 'HIGH-RISK'
+                        ? `Registered High-Risk Area match: ${liveDetailRequest.matchedHighRiskArea?.areaName || liveDetailRequest.barangayResolved} (${liveDetailRequest.matchedHighRiskArea?.riskLevel || 'High'} Risk).`
+                        : 'Household is not currently located in a registered active High-Risk Area.'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Admin Remarks / Correction Request Notice */}
+              {liveDetailRequest.adminRemarks && (
+                <div className="brgy-admin-remark-callout" style={{ marginBottom: 14 }}>
+                  <AlertTriangle size={16} />
+                  <div>
+                    <strong>Admin Review / Correction Remarks:</strong>
+                    <p>{liveDetailRequest.adminRemarks}</p>
+                  </div>
+                </div>
+              )}
+
               <div className="requests-detail-section">
                 <div className="requests-detail-row">
                   <span className="requests-detail-label">Request ID</span>
-                  <span className="requests-detail-value">{detailRequest.requestId}</span>
+                  <span className="requests-detail-value">{liveDetailRequest.requestId}</span>
                 </div>
-                {detailRequest.disasterType && (
+                {liveDetailRequest.disasterType && (
                   <div className="requests-detail-row">
                     <span className="requests-detail-label">Disaster Incident</span>
                     <span className="requests-detail-value" style={{ fontWeight: 600, color: '#1674D1' }}>
-                      {detailRequest.disasterType}
+                      {liveDetailRequest.disasterType}
                     </span>
                   </div>
                 )}
-                {detailRequest.householdNumber && (
+                {liveDetailRequest.householdNumber && (
                   <div className="requests-detail-row">
                     <span className="requests-detail-label">Household No.</span>
                     <span className="requests-detail-value" style={{ fontWeight: 700, color: '#1674D1' }}>
-                      {detailRequest.householdNumber}
+                      {liveDetailRequest.householdNumber}
                     </span>
                   </div>
                 )}
                 <div className="requests-detail-row">
-                  <span className="requests-detail-label">Location</span>
-                  <span className="requests-detail-value">{detailRequest.location}</span>
+                  <span className="requests-detail-label">Household Address</span>
+                  <span className="requests-detail-value">{liveDetailRequest.location}</span>
                 </div>
-                {detailRequest.barangay && (
-                  <div className="requests-detail-row">
-                    <span className="requests-detail-label">Barangay</span>
-                    <span className="requests-detail-value">{detailRequest.barangay}</span>
-                  </div>
-                )}
-                {detailRequest.contactNumber && (
+                <div className="requests-detail-row">
+                  <span className="requests-detail-label">Barangay</span>
+                  <span className="requests-detail-value">{liveDetailRequest.barangayResolved}</span>
+                </div>
+                <div className="requests-detail-row">
+                  <span className="requests-detail-label">Purok / Sitio</span>
+                  <span className="requests-detail-value">{liveDetailRequest.purokSitioResolved}</span>
+                </div>
+                {liveDetailRequest.contactNumber && (
                   <div className="requests-detail-row">
                     <span className="requests-detail-label">Contact</span>
-                    <span className="requests-detail-value">{detailRequest.contactNumber}</span>
+                    <span className="requests-detail-value">{liveDetailRequest.contactNumber}</span>
                   </div>
                 )}
                 <div className="requests-detail-row">
                   <span className="requests-detail-label">4Ps Beneficiary</span>
-                  <span className="requests-detail-value">{detailRequest.is4PsBeneficiary ? 'Yes (4Ps Registered)' : 'No'}</span>
+                  <span className="requests-detail-value">{liveDetailRequest.is4PsBeneficiary ? 'Yes (4Ps Registered)' : 'No'}</span>
                 </div>
-                {detailRequest.houseOwnership && (
+                {liveDetailRequest.houseOwnership && (
                   <div className="requests-detail-row">
                     <span className="requests-detail-label">House Ownership</span>
-                    <span className="requests-detail-value" style={{ textTransform: 'capitalize' }}>{detailRequest.houseOwnership}</span>
-                  </div>
-                )}
-                {detailRequest.shelterDamage && detailRequest.shelterDamage !== 'none' && (
-                  <div className="requests-detail-row">
-                    <span className="requests-detail-label">Shelter Damage</span>
-                    <span className="requests-detail-value" style={{ textTransform: 'capitalize' }}>
-                      {detailRequest.shelterDamage.replace('-', ' ')}
-                    </span>
+                    <span className="requests-detail-value" style={{ textTransform: 'capitalize' }}>{liveDetailRequest.houseOwnership}</span>
                   </div>
                 )}
                 <div className="requests-detail-row">
+                  <span className="requests-detail-label">Damage Classification</span>
+                  <span className={`brgy-damage-badge ${liveDetailRequest.damageInfo.badgeClass}`}>
+                    {liveDetailRequest.damageInfo.code === 'none'
+                      ? 'Legacy / Unspecified'
+                      : liveDetailRequest.damageInfo.label}
+                  </span>
+                </div>
+                <div className="requests-detail-row">
                   <span className="requests-detail-label">Most Needed</span>
                   <span className="requests-detail-value">
-                    {detailRequest.primaryNeeds && detailRequest.primaryNeeds.length > 0 ? (
+                    {liveDetailRequest.primaryNeeds && liveDetailRequest.primaryNeeds.length > 0 ? (
                       <span className="requests-needs-badges">
-                        {detailRequest.primaryNeeds.map((need) => (
+                        {liveDetailRequest.primaryNeeds.map((need) => (
                           <span key={need} className="requests-need-badge">{need}</span>
                         ))}
                       </span>
                     ) : (
-                      detailRequest.primaryNeed || '—'
+                      liveDetailRequest.primaryNeed || '—'
                     )}
                   </span>
                 </div>
                 <div className="requests-detail-row">
                   <span className="requests-detail-label">PWD Assistive Device</span>
-                  <span className="requests-detail-value">{detailRequest.assistiveDevice || 'None'}</span>
+                  <span className="requests-detail-value">{liveDetailRequest.assistiveDevice || 'None'}</span>
                 </div>
                 <div className="requests-detail-row">
                   <span className="requests-detail-label">Family Members</span>
-                  <span className="requests-detail-value">{detailRequest.familyMembers || '—'}</span>
+                  <span className="requests-detail-value">{liveDetailRequest.familyMembers || '—'}</span>
                 </div>
                 <div className="requests-detail-row">
                   <span className="requests-detail-label">Evacuation Center</span>
                   <span className="requests-detail-value">
-                    {detailRequest.hasEvacuationCenter ? 'Yes (Evacuated)' : 'No (Home / Unverified)'}
+                    {liveDetailRequest.hasEvacuationCenter ? 'Yes (Evacuated)' : 'No (Home / Unverified)'}
                   </span>
                 </div>
                 <div className="requests-detail-row">
                   <span className="requests-detail-label">Status</span>
-                  <span className={`dashboard-status ${getStatusClass(detailRequest.status)}`}>
-                    {getStatusLabel(detailRequest.status)}
+                  <span className={`dashboard-status ${getStatusClass(liveDetailRequest.status)}`}>
+                    {getStatusLabel(liveDetailRequest.status)}
                   </span>
                 </div>
                 <div className="requests-detail-row">
-                  <span className="requests-detail-label">Date Created</span>
-                  <span className="requests-detail-value">{formatRequestDate(detailRequest.createdAt)}</span>
+                  <span className="requests-detail-label">Date Submitted</span>
+                  <span className="requests-detail-value">{formatRequestDate(liveDetailRequest.createdAt)}</span>
                 </div>
                 <div className="requests-detail-row">
-                  <span className="requests-detail-label">Created By</span>
-                  <span className="requests-detail-value">{detailRequest.createdByName || '—'}</span>
+                  <span className="requests-detail-label">Last Updated</span>
+                  <span className="requests-detail-value">
+                    {formatRequestDate(liveDetailRequest.updatedAt || liveDetailRequest.createdAt)}
+                  </span>
+                </div>
+                <div className="requests-detail-row">
+                  <span className="requests-detail-label">Submitted By</span>
+                  <span className="requests-detail-value">{liveDetailRequest.createdByName || '—'}</span>
                 </div>
               </div>
 
-              {(detailRequest.repBirthDate || detailRequest.repAge || detailRequest.repSex || detailRequest.repCivilStatus || detailRequest.repOccupation || detailRequest.repMonthlyIncome) && (
+              {/* Uploaded Evidence Gallery */}
+              {Array.isArray(liveDetailRequest.evidenceFiles) && liveDetailRequest.evidenceFiles.length > 0 && (
+                <div className="requests-detail-section">
+                  <div className="requests-detail-section-title">
+                    <Paperclip size={13} style={{ marginRight: 5, verticalAlign: 'middle' }} />
+                    Uploaded Evidence ({liveDetailRequest.evidenceFiles.length})
+                  </div>
+                  <div className="brgy-detail-evidence-grid">
+                    {liveDetailRequest.evidenceFiles.map((ev) => (
+                      <a
+                        key={ev.id}
+                        href={ev.downloadUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="brgy-detail-evidence-card"
+                      >
+                        {ev.isImage ? (
+                          <img src={ev.downloadUrl} alt={ev.fileName} className="brgy-detail-ev-img" />
+                        ) : (
+                          <div className="brgy-detail-ev-pdf">
+                            <FileText size={24} />
+                            <span>PDF Document</span>
+                          </div>
+                        )}
+                        <div className="brgy-detail-ev-info">
+                          <div className="brgy-detail-ev-name">
+                            <span>{ev.fileName}</span>
+                            <ExternalLink size={11} />
+                          </div>
+                          {ev.description && <p className="brgy-detail-ev-desc">{ev.description}</p>}
+                          <span className="brgy-detail-ev-meta">
+                            {formatFileSize(ev.size)} • {ev.uploadedByName || 'Barangay'}
+                          </span>
+                        </div>
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Correction Remarks History */}
+              {Array.isArray(liveDetailRequest.correctionRemarks) && liveDetailRequest.correctionRemarks.length > 0 && (
+                <div className="requests-detail-section">
+                  <div className="requests-detail-section-title">
+                    <MessageSquare size={13} style={{ marginRight: 5, verticalAlign: 'middle' }} />
+                    Correction Remarks ({liveDetailRequest.correctionRemarks.length})
+                  </div>
+                  <div className="brgy-remarks-list">
+                    {[...liveDetailRequest.correctionRemarks].reverse().map((rem) => (
+                      <div key={rem.id} className="brgy-remark-item">
+                        <div className="brgy-remark-text">{rem.message}</div>
+                        <div className="brgy-remark-meta">
+                          <span>{rem.authorName || rem.authorEmail || 'Barangay Official'}</span>
+                          <span>•</span>
+                          <span>{rem.createdAt ? new Date(rem.createdAt).toLocaleString() : '—'}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Request History / Activity Logs */}
+              <RequestHistoryTimeline request={liveDetailRequest} />
+
+              {(liveDetailRequest.repBirthDate || liveDetailRequest.repAge || liveDetailRequest.repSex || liveDetailRequest.repCivilStatus || liveDetailRequest.repOccupation || liveDetailRequest.repMonthlyIncome) && (
                 <div className="requests-detail-section">
                   <div className="requests-detail-section-title">Head of Family Demographics</div>
-                  {detailRequest.repBirthDate && (
+                  {liveDetailRequest.repBirthDate && (
                     <div className="requests-detail-row">
                       <span className="requests-detail-label">Date of Birth</span>
-                      <span className="requests-detail-value">{detailRequest.repBirthDate}</span>
+                      <span className="requests-detail-value">{liveDetailRequest.repBirthDate}</span>
                     </div>
                   )}
-                  {detailRequest.repAge && (
+                  {liveDetailRequest.repAge && (
                     <div className="requests-detail-row">
                       <span className="requests-detail-label">Age</span>
-                      <span className="requests-detail-value">{detailRequest.repAge} yrs old</span>
+                      <span className="requests-detail-value">{liveDetailRequest.repAge} yrs old</span>
                     </div>
                   )}
-                  {detailRequest.repSex && (
+                  {liveDetailRequest.repSex && (
                     <div className="requests-detail-row">
                       <span className="requests-detail-label">Sex</span>
-                      <span className="requests-detail-value">{detailRequest.repSex}</span>
+                      <span className="requests-detail-value">{liveDetailRequest.repSex}</span>
                     </div>
                   )}
-                  {detailRequest.repCivilStatus && (
+                  {liveDetailRequest.repCivilStatus && (
                     <div className="requests-detail-row">
                       <span className="requests-detail-label">Civil Status</span>
-                      <span className="requests-detail-value">{detailRequest.repCivilStatus}</span>
+                      <span className="requests-detail-value">{liveDetailRequest.repCivilStatus}</span>
                     </div>
                   )}
-                  {detailRequest.repOccupation && (
+                  {liveDetailRequest.repOccupation && (
                     <div className="requests-detail-row">
                       <span className="requests-detail-label">Occupation</span>
-                      <span className="requests-detail-value">{detailRequest.repOccupation}</span>
+                      <span className="requests-detail-value">{liveDetailRequest.repOccupation}</span>
                     </div>
                   )}
-                  {detailRequest.repMonthlyIncome && (
+                  {liveDetailRequest.repMonthlyIncome && (
                     <div className="requests-detail-row">
                       <span className="requests-detail-label">Monthly Net Income</span>
-                      <span className="requests-detail-value">{detailRequest.repMonthlyIncome}</span>
+                      <span className="requests-detail-value">{liveDetailRequest.repMonthlyIncome}</span>
                     </div>
                   )}
                 </div>
               )}
 
-              {detailRequest.familyMembersList && detailRequest.familyMembersList.length > 0 && (
+              {liveDetailRequest.familyMembersList && liveDetailRequest.familyMembersList.length > 0 && (
                 <div className="requests-detail-section">
                   <div className="requests-detail-section-title">
-                    Household Members ({detailRequest.familyMembersList.length})
+                    Household Members ({liveDetailRequest.familyMembersList.length})
                   </div>
                   <div className="requests-detail-members-table-wrap">
                     <table className="requests-detail-members-table">
@@ -1082,7 +1383,7 @@ export default function Requests() {
                         </tr>
                       </thead>
                       <tbody>
-                        {detailRequest.familyMembersList.map((m, idx) => (
+                        {liveDetailRequest.familyMembersList.map((m, idx) => (
                           <tr key={idx}>
                             <td>{idx + 1}</td>
                             <td style={{ fontWeight: 600 }}>{m.name || '—'}</td>
@@ -1097,11 +1398,11 @@ export default function Requests() {
                 </div>
               )}
 
-              {detailRequest.categories && Object.keys(detailRequest.categories).length > 0 && (
+              {liveDetailRequest.categories && Object.keys(liveDetailRequest.categories).length > 0 && (
                 <div className="requests-detail-section">
                   <div className="requests-detail-section-title">Affected Vulnerable Groups</div>
                   {Object.entries(CATEGORY_META).map(([key, meta]) => {
-                    const cat = detailRequest.categories[key]
+                    const cat = liveDetailRequest.categories[key]
                     if (!cat || (!cat.count && !cat.needs)) return null
                     const Icon = meta.icon
                     return (
@@ -1120,16 +1421,16 @@ export default function Requests() {
                 </div>
               )}
 
-              {detailRequest.description && (
+              {liveDetailRequest.description && (
                 <div className="requests-detail-section requests-detail-notes">
                   <div className="requests-detail-section-title">Additional Notes</div>
-                  <p>{detailRequest.description}</p>
+                  <p>{liveDetailRequest.description}</p>
                 </div>
               )}
 
               {isAdmin && (
                 <RequestMiniMap
-                  request={detailRequest}
+                  request={liveDetailRequest}
                   onOpenMap={(target) => {
                     navigate('/map', {
                       state: {
@@ -1149,9 +1450,9 @@ export default function Requests() {
               {isAdmin ? (
                 <select
                   className="requests-status-select"
-                  value={detailRequest.status}
-                  disabled={updatingId === detailRequest.docId}
-                  onChange={(e) => handleStatusChange(detailRequest.docId, e.target.value)}
+                  value={liveDetailRequest.status}
+                  disabled={updatingId === liveDetailRequest.docId}
+                  onChange={(e) => handleStatusChange(liveDetailRequest.docId, e.target.value)}
                   aria-label="Change request status"
                 >
                   {REQUEST_STATUSES.map((s) => (
@@ -1159,20 +1460,32 @@ export default function Requests() {
                   ))}
                 </select>
               ) : (
-                <span className={`dashboard-status ${getStatusClass(detailRequest.status)}`}>
-                  {getStatusLabel(detailRequest.status)}
+                <span className={`dashboard-status ${getStatusClass(liveDetailRequest.status)}`}>
+                  {getStatusLabel(liveDetailRequest.status)}
                 </span>
               )}
-              <button
-                type="button"
-                className="requests-delete-btn"
-                disabled={updatingId === detailRequest.docId}
-                onClick={() => handleDelete(detailRequest.docId)}
-                title="Delete this request"
-              >
-                <Trash2 size={12} />
-                <span>Delete</span>
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {liveDetailRequest.status !== 'completed' && (
+                  <button
+                    type="button"
+                    className="brgy-action-btn edit"
+                    onClick={() => setEditingRequest(liveDetailRequest)}
+                  >
+                    <Edit3 size={13} />
+                    <span>Edit Request</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="requests-delete-btn"
+                  disabled={updatingId === liveDetailRequest.docId}
+                  onClick={() => handleDelete(liveDetailRequest.docId)}
+                  title="Delete this request"
+                >
+                  <Trash2 size={12} />
+                  <span>Delete</span>
+                </button>
+              </div>
             </div>
           </aside>
         </div>
@@ -1362,7 +1675,20 @@ export default function Requests() {
                       <strong>{duplicateRequest.location || duplicateRequest.barangay || 'City of Naga'}</strong>.
                     </p>
                     <div className="requests-duplicate-action-note">
-                      ⚠️ <strong>Repeated request blocked:</strong> An administrator must delete their previous active request (<strong>{duplicateRequest.requestId}</strong>) before this family can request relief again.
+                      <span>
+                        ⚠️ <strong>Duplicate blocked in current relief operation:</strong> Review or edit the existing record (<strong>{duplicateRequest.requestId}</strong>) instead of creating a duplicate.
+                      </span>
+                      <button
+                        type="button"
+                        className="brgy-view-dup-btn"
+                        onClick={() => {
+                          setShowForm(false)
+                          setDetailRequest(duplicateRequest)
+                        }}
+                      >
+                        <Eye size={13} />
+                        <span>View Existing Request</span>
+                      </button>
                     </div>
                   </div>
                 )}
@@ -1564,6 +1890,38 @@ export default function Requests() {
                 )}
               </div>
 
+              {/* Barangay & Purok/Sitio */}
+              <div className="requests-form-grid">
+                <div className="requests-form-field">
+                  <label htmlFor="rr-barangay">Barangay</label>
+                  <select
+                    id="rr-barangay"
+                    className="requests-form-select"
+                    value={form.barangay}
+                    onChange={(e) => setForm((f) => ({ ...f, barangay: e.target.value }))}
+                    disabled={saving}
+                  >
+                    <option value="">Select Barangay (or auto-detect from address)</option>
+                    {ALL_NAGA_BARANGAYS.map((b) => (
+                      <option key={b} value={b}>
+                        {b}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="requests-form-field">
+                  <label htmlFor="rr-purok">Purok / Sitio</label>
+                  <input
+                    id="rr-purok"
+                    type="text"
+                    placeholder="e.g. Purok 3 / Sitio Sindulan"
+                    value={form.purokSitio}
+                    onChange={(e) => setForm((f) => ({ ...f, purokSitio: e.target.value }))}
+                    disabled={saving}
+                  />
+                </div>
+              </div>
+
               {/* Location / Address */}
               <div className="requests-form-field">
                 <label htmlFor="rr-location">Location / Address</label>
@@ -1571,11 +1929,16 @@ export default function Requests() {
                   <LocationAutocomplete
                     id="rr-location"
                     value={form.location}
-                    onChange={(v) => setForm((f) => ({ ...f, location: v }))}
+                    onChange={(v) =>
+                      setForm((f) => {
+                        const detected = !f.barangay ? detectBarangayFromText(v) : ''
+                        return { ...f, location: v, ...(detected ? { barangay: detected } : {}) }
+                      })
+                    }
                     onCoordChange={(c) => setForm((f) => ({ ...f, lat: c.lat, lng: c.lng }))}
                     disabled={saving}
                     className={locationInvalid ? 'requests-field-invalid' : ''}
-                    placeholder="e.g. Barangay Mabolo, Naga City"
+                    placeholder="e.g. Sitio Sindulan, Brgy. Tinaan, City of Naga"
                   />
                   <button
                     type="button"
@@ -1591,6 +1954,43 @@ export default function Requests() {
                   <span className="requests-field-error-text">Please enter the location / address</span>
                 )}
               </div>
+
+              {/* Live Automatic Priority Preview Banner (Read-Only) */}
+              {formPriorityPreview && (
+                <div
+                  className={`brgy-priority-banner ${
+                    formPriorityPreview.priorityLevel === 'HIGH-RISK' ? 'is-high' : 'is-low'
+                  }`}
+                  style={{ marginBottom: 16 }}
+                >
+                  <div className="brgy-priority-banner-left">
+                    {formPriorityPreview.priorityLevel === 'HIGH-RISK' ? (
+                      <ShieldAlert size={18} className="text-red" />
+                    ) : (
+                      <ShieldCheck size={18} className="text-bright-blue" />
+                    )}
+                    <div>
+                      <div className="brgy-priority-banner-title">
+                        <span
+                          className={`brgy-prio-badge ${
+                            formPriorityPreview.priorityLevel === 'HIGH-RISK' ? 'high-risk' : 'low-risk'
+                          }`}
+                        >
+                          {formPriorityPreview.priorityLevel === 'HIGH-RISK'
+                            ? 'HIGH-RISK PRIORITY'
+                            : 'LOW-RISK PRIORITY'}
+                        </span>
+                        <span className="brgy-prio-readonly-tag">Auto-Assigned by Admin Rules</span>
+                      </div>
+                      <p className="brgy-priority-banner-desc">
+                        {formPriorityPreview.priorityLevel === 'HIGH-RISK'
+                          ? `Matches active High-Risk Area "${formPriorityPreview.matchedHighRiskArea?.areaName}" (${formPriorityPreview.matchedHighRiskArea?.riskLevel} Risk). Admin will be alerted automatically.`
+                          : 'Not currently in a registered active High-Risk Area. Priority is determined automatically upon submission.'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Most Needed Relief Items (Multiple Choice) */}
               <div className="requests-form-field">
@@ -1864,6 +2264,24 @@ export default function Requests() {
             </form>
           </div>
         </div>
+      )}
+      {editingRequest && (
+        <EditRequestModal
+          request={editingRequest}
+          allRequests={evaluatedRequests}
+          highRiskAreas={highRiskAreas}
+          priorityCriteria={priorityCriteria}
+          currentUser={currentActor}
+          onClose={() => setEditingRequest(null)}
+          onSaved={(msg) => {
+            setEditingRequest(null)
+            showToast(msg)
+          }}
+          onViewDuplicate={(dup) => {
+            setEditingRequest(null)
+            setDetailRequest(dup)
+          }}
+        />
       )}
     </DashboardLayout>
   )

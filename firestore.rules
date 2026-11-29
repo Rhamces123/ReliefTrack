@@ -46,6 +46,8 @@ rules_version = '2';
 // Fields:
 //   - createdBy: string (required, immutable for non-admins, must match auth.uid on create)
 //   - status: string (required, 'pending' on create; enum: 'pending' | 'approved' | 'in-progress' | 'completed' | 'rejected')
+//   - shelterDamage: string (required on create & non-admin update; enum: 'partially-damaged' | 'totally-damaged')
+//   - activityHistory: list (optional, max 200 items, non-shrinking on non-admin update)
 //   - priorityLevel, priorityScore, priorityReasons, matchedHighRiskArea: immutable for non-admins
 //   - disasterType, location, barangay, purokSitio, description, requesterName, etc.
 //
@@ -125,12 +127,54 @@ service cloud.firestore {
       return status in ['pending', 'approved', 'in-progress', 'completed', 'rejected'];
     }
 
+    function isValidShelterDamage(data) {
+      return 'shelterDamage' in data
+        && data.shelterDamage is string
+        && data.shelterDamage in ['partially-damaged', 'totally-damaged'];
+    }
+
+    function isValidReliefRequestPayload(data) {
+      return isValidShelterDamage(data)
+        && isOptionalString(data, 'location', 500)
+        && isOptionalString(data, 'description', 5000)
+        && isOptionalString(data, 'barangay', 200)
+        && isOptionalString(data, 'purokSitio', 200)
+        && (!('activityHistory' in data) || (data.activityHistory is list && data.activityHistory.size() <= 200));
+    }
+
+    function isUserMatchingBarangay(userData, targetBarangay) {
+      let userBarangay = userData.get('barangay', '');
+      let userLocation = userData.get('location', '');
+      return (userBarangay is string && userBarangay.lower() == targetBarangay.lower())
+        || (userLocation is string
+            && userLocation.lower().matches('.*' + targetBarangay.lower() + '.*'));
+    }
+
+    function isSameBarangayOfficial() {
+      return resource.data.get('barangay', '') is string
+        && resource.data.get('barangay', '').size() > 0
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && isUserMatchingBarangay(
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+             resource.data.barangay
+           );
+    }
+
     function priorityAndStatusUnchanged() {
-      return request.resource.data.get('priorityLevel', null) == resource.data.get('priorityLevel', null)
+      return request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.get('priorityLevel', null) == resource.data.get('priorityLevel', null)
         && request.resource.data.get('priorityScore', null) == resource.data.get('priorityScore', null)
         && request.resource.data.get('priorityReasons', null) == resource.data.get('priorityReasons', null)
         && request.resource.data.get('matchedHighRiskArea', null) == resource.data.get('matchedHighRiskArea', null)
         && request.resource.data.status == resource.data.status;
+    }
+
+    function isValidActivityHistoryUpdate() {
+      let prevHistory = resource.data.get('activityHistory', []);
+      let nextHistory = request.resource.data.get('activityHistory', []);
+      return nextHistory is list
+        && nextHistory.size() <= 200
+        && (!(prevHistory is list) || nextHistory.size() >= prevHistory.size());
     }
 
     // ===============================================================
@@ -159,15 +203,13 @@ service cloud.firestore {
       allow create: if isAuthenticated()
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.status == 'pending'
-        && isOptionalString(request.resource.data, 'location', 500)
-        && isOptionalString(request.resource.data, 'description', 5000);
+        && isValidReliefRequestPayload(request.resource.data);
       allow update: if (isAdmin() && isValidReliefRequestStatus(request.resource.data.status))
         || (isAuthenticated()
-          && resource.data.createdBy == request.auth.uid
-          && request.resource.data.createdBy == resource.data.createdBy
+          && (resource.data.createdBy == request.auth.uid || isSameBarangayOfficial())
           && priorityAndStatusUnchanged()
-          && isOptionalString(request.resource.data, 'location', 500)
-          && isOptionalString(request.resource.data, 'description', 5000));
+          && isValidReliefRequestPayload(request.resource.data)
+          && isValidActivityHistoryUpdate());
       allow delete: if isAdmin()
         || (isAuthenticated() && resource.data.createdBy == request.auth.uid);
     }
