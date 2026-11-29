@@ -246,3 +246,178 @@ export const deleteUserAccount = functions
 
     return { success: true };
   });
+
+function normalizeLoc(value: string): string {
+  if (!value || typeof value !== "string") return "";
+  return value
+    .toLowerCase()
+    .replace(/\b(brgy\.?|barangay|purok|prk\.?|sitio|st\.?)\b/gi, " ")
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const RISK_RANK: Record<string, number> = { Critical: 3, High: 2, Elevated: 1 };
+
+export const onReliefRequestCreated = functions
+  .region("asia-southeast1")
+  .firestore.document("reliefRequests/{requestId}")
+  .onCreate(async (snap, context) => {
+    const reqData = snap.data() || {};
+    const requestDocId = context.params.requestId;
+    const db = admin.firestore();
+
+    const [areasSnap, criteriaSnap] = await Promise.all([
+      db.collection("highRiskAreas").where("status", "==", "Active").get(),
+      db.doc("priorityCriteria/default").get(),
+    ]);
+
+    const criteria = {
+      highRiskAreaWeight: 50,
+      totallyDamagedEnabled: true,
+      totallyDamagedWeight: 30,
+      partiallyDamagedEnabled: true,
+      partiallyDamagedWeight: 15,
+      vulnerableMembersEnabled: true,
+      vulnerableMembersWeight: 15,
+      is4PsBeneficiaryEnabled: true,
+      is4PsBeneficiaryWeight: 10,
+      informalSettlerEnabled: true,
+      informalSettlerWeight: 5,
+      largeHouseholdEnabled: true,
+      largeHouseholdWeight: 5,
+      largeHouseholdThreshold: 5,
+      ...(criteriaSnap.exists ? criteriaSnap.data() : {}),
+    };
+
+    const reqBrgy = normalizeLoc(reqData.barangay || "");
+    const reqPurok = normalizeLoc(reqData.purokSitio || "");
+    const reqLoc = normalizeLoc(reqData.location || "");
+
+    const matchedAreas: any[] = [];
+    for (const d of areasSnap.docs) {
+      const area = { docId: d.id, ...d.data() } as any;
+      const aBrgy = normalizeLoc(area.barangay || "");
+      const aPurok = normalizeLoc(area.purokSitio || "");
+      const aName = normalizeLoc(area.areaName || "");
+      if (!aBrgy && !aPurok && !aName) continue;
+
+      const brgyMatch = !!aBrgy && (reqBrgy === aBrgy || reqBrgy.includes(aBrgy) || reqLoc.includes(aBrgy));
+      const purokMatch = !!aPurok && (reqPurok === aPurok || reqPurok.includes(aPurok) || reqLoc.includes(aPurok));
+      const nameMatch = !!aName && reqLoc.includes(aName);
+
+      let isMatch = false;
+      if (aBrgy && aPurok) isMatch = brgyMatch && (purokMatch || nameMatch);
+      else if (aBrgy) isMatch = brgyMatch || nameMatch;
+      else if (aPurok) isMatch = purokMatch || nameMatch;
+      else if (aName) isMatch = nameMatch;
+
+      if (isMatch) matchedAreas.push(area);
+    }
+
+    matchedAreas.sort((a, b) => (RISK_RANK[b.riskLevel] || 0) - (RISK_RANK[a.riskLevel] || 0));
+    const best = matchedAreas[0] || null;
+    const isHighRisk = !!best;
+
+    const reasons: string[] = [];
+    let score = 0;
+
+    if (isHighRisk) {
+      const w = Math.max(1, Number(criteria.highRiskAreaWeight) || 50);
+      score += w;
+      const locLabel = [best.areaName, best.barangay ? `Brgy. ${best.barangay}` : "", best.purokSitio || ""]
+        .filter(Boolean)
+        .join(", ");
+      reasons.push(`Household located in registered High-Risk Area (${locLabel} — ${best.riskLevel || "High"} Risk) [+${w} pts]`);
+    } else {
+      reasons.push("Household is not located in any registered active High-Risk Area (Low-Risk Location)");
+    }
+
+    const damage = String(reqData.shelterDamage || "").toLowerCase();
+    if (damage === "totally-damaged" && criteria.totallyDamagedEnabled) {
+      const w = Math.max(0, Number(criteria.totallyDamagedWeight) || 0);
+      score += w;
+      reasons.push(`Shelter classified as Totally Damaged [+${w} pts]`);
+    } else if (damage === "partially-damaged" && criteria.partiallyDamagedEnabled) {
+      const w = Math.max(0, Number(criteria.partiallyDamagedWeight) || 0);
+      score += w;
+      reasons.push(`Shelter classified as Partially Damaged [+${w} pts]`);
+    }
+
+    if (criteria.vulnerableMembersEnabled && reqData.categories) {
+      const cats = reqData.categories;
+      const hasVuln =
+        Number(cats.pwd?.count) > 0 ||
+        Number(cats.pregnantWomen?.count) > 0 ||
+        Number(cats.elders?.count) > 0 ||
+        Number(cats.childrenBelow7?.count) > 0;
+      if (hasVuln) {
+        const w = Math.max(0, Number(criteria.vulnerableMembersWeight) || 0);
+        score += w;
+        reasons.push(`Vulnerable household members present [+${w} pts]`);
+      }
+    }
+
+    if (criteria.is4PsBeneficiaryEnabled && reqData.is4PsBeneficiary) {
+      const w = Math.max(0, Number(criteria.is4PsBeneficiaryWeight) || 0);
+      score += w;
+      reasons.push(`Registered 4Ps Beneficiary household [+${w} pts]`);
+    }
+
+    if (criteria.informalSettlerEnabled && String(reqData.houseOwnership || "").toLowerCase() === "informal-settler") {
+      const w = Math.max(0, Number(criteria.informalSettlerWeight) || 0);
+      score += w;
+      reasons.push(`Informal settler household classification [+${w} pts]`);
+    }
+
+    const threshold = Math.max(1, Number(criteria.largeHouseholdThreshold) || 5);
+    if (criteria.largeHouseholdEnabled && Number(reqData.familyMembers || 0) >= threshold) {
+      const w = Math.max(0, Number(criteria.largeHouseholdWeight) || 0);
+      score += w;
+      reasons.push(`Large household size (${reqData.familyMembers} members, ≥ ${threshold}) [+${w} pts]`);
+    }
+
+    const matchedHighRiskArea = best
+      ? {
+          docId: best.docId,
+          areaName: best.areaName || "",
+          barangay: best.barangay || "",
+          purokSitio: best.purokSitio || "",
+          riskLevel: best.riskLevel || "High",
+        }
+      : null;
+
+    await snap.ref.update({
+      priorityLevel: isHighRisk ? "HIGH-RISK" : "LOW-RISK",
+      priorityScore: score,
+      priorityReasons: reasons,
+      matchedHighRiskArea,
+      assessedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    if (isHighRisk) {
+      const notifId = `highrisk_${requestDocId}`;
+      const notifRef = db.doc(`adminNotifications/${notifId}`);
+      const existing = await notifRef.get();
+      if (!existing.exists) {
+        await notifRef.set({
+          type: "HIGH_RISK_REQUEST",
+          requestDocId,
+          requestId: reqData.requestId || "",
+          householdNumber: reqData.householdNumber || "N/A",
+          requesterName: reqData.requesterName || reqData.createdByName || "Beneficiary",
+          barangay: reqData.barangay || "",
+          purokSitio: reqData.purokSitio || "",
+          location: reqData.location || reqData.barangay || "",
+          matchedAreaName: best.areaName || "",
+          riskLevel: best.riskLevel || "High",
+          priorityLevel: "HIGH-RISK",
+          priorityScore: score,
+          reason: reasons[0],
+          reasons,
+          read: false,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+      }
+    }
+  });

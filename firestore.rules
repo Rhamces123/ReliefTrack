@@ -1,13 +1,185 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Admin Dashboard & Priority Assessment)
+// ===============================================================
+//
+// Collection: highRiskAreas
+// Document ID: auto-generated {areaId}
+// Fields:
+//   - areaName: string (required, 1..200 chars)
+//   - barangay: string (required, 1..200 chars)
+//   - purokSitio: string (optional, 0..200 chars)
+//   - description: string (optional, 0..2000 chars)
+//   - riskLevel: string (required, enum: 'Critical' | 'High' | 'Elevated')
+//   - status: string (required, enum: 'Active' | 'Inactive')
+//   - dateAdded, createdAt, updatedAt: timestamp (optional)
+//   - createdBy, createdByName, updatedBy: string (optional)
+//
+// Collection: priorityCriteria
+// Document ID: 'default' (or {criteriaId})
+// Fields:
+//   - highRiskAreaEnabled: bool (optional)
+//   - highRiskAreaWeight: number (optional, 0..100)
+//   - totallyDamagedEnabled, partiallyDamagedEnabled, vulnerableMembersEnabled,
+//     is4PsBeneficiaryEnabled, informalSettlerEnabled, largeHouseholdEnabled: bool (optional)
+//   - totallyDamagedWeight, partiallyDamagedWeight, vulnerableMembersWeight,
+//     is4PsBeneficiaryWeight, informalSettlerWeight, largeHouseholdWeight: number (optional, 0..100)
+//   - largeHouseholdThreshold: number (optional, 2..20)
+//   - activeReliefOperationId, activeReliefOperationName: string (optional, 0..200 chars)
+//   - updatedBy, updatedByName: string (optional)
+//   - updatedAt: timestamp (optional)
+//
+// Collection: adminNotifications
+// Document ID: 'highrisk_{requestDocId}' (or {notifId})
+// Fields:
+//   - type: string (required on non-admin create: 'HIGH_RISK_REQUEST')
+//   - read: bool (required on non-admin create: false)
+//   - requestDocId, requestId, householdNumber, requesterName, barangay,
+//     purokSitio, location, matchedAreaName, riskLevel, priorityLevel, reason: string
+//   - priorityScore: number
+//   - reasons: list (max 20 items)
+//   - createdAt, readAt: timestamp
+//
+// Collection: reliefRequests
+// Document ID: auto-generated {requestId}
+// Fields:
+//   - createdBy: string (required, immutable for non-admins, must match auth.uid on create)
+//   - status: string (required, 'pending' on create; enum: 'pending' | 'approved' | 'in-progress' | 'completed' | 'rejected')
+//   - priorityLevel, priorityScore, priorityReasons, matchedHighRiskArea: immutable for non-admins
+//   - disasterType, location, barangay, purokSitio, description, requesterName, etc.
+//
+// Existing collections preserved intact:
+//   users, deletedUsers, inventoryItems, families, donations,
+//   disasterIncidents, settings,
+//   users/{userId}/knownDevices/{deviceId}, users/{userId}/loginHistory/{loginId}
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return request.auth != null && (
+        request.auth.token.email == 'admin@relieftrack.com' ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'Admin')
+      );
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidHighRiskArea(data) {
+      return isNonEmptyString(data.areaName, 200)
+        && isNonEmptyString(data.barangay, 200)
+        && data.riskLevel in ['Critical', 'High', 'Elevated']
+        && data.status in ['Active', 'Inactive']
+        && isOptionalString(data, 'purokSitio', 200)
+        && isOptionalString(data, 'description', 2000);
+    }
+
+    function isValidPriorityCriteria(data) {
+      return isOptionalNumberInRange(data, 'highRiskAreaWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'totallyDamagedWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'partiallyDamagedWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'vulnerableMembersWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'is4PsBeneficiaryWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'informalSettlerWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'largeHouseholdWeight', 0, 100)
+        && isOptionalNumberInRange(data, 'largeHouseholdThreshold', 2, 20)
+        && isOptionalString(data, 'activeReliefOperationId', 200)
+        && isOptionalString(data, 'activeReliefOperationName', 200);
+    }
+
+    function isValidHighRiskNotificationCreate(notifId, data) {
+      return notifId.matches('^highrisk_.+')
+        && data.type == 'HIGH_RISK_REQUEST'
+        && data.read == false
+        && isOptionalString(data, 'requestDocId', 128)
+        && isOptionalString(data, 'reason', 1000)
+        && (!('reasons' in data) || (data.reasons is list && data.reasons.size() <= 20));
+    }
+
+    function isValidReliefRequestStatus(status) {
+      return status in ['pending', 'approved', 'in-progress', 'completed', 'rejected'];
+    }
+
+    function priorityAndStatusUnchanged() {
+      return request.resource.data.get('priorityLevel', null) == resource.data.get('priorityLevel', null)
+        && request.resource.data.get('priorityScore', null) == resource.data.get('priorityScore', null)
+        && request.resource.data.get('priorityReasons', null) == resource.data.get('priorityReasons', null)
+        && request.resource.data.get('matchedHighRiskArea', null) == resource.data.get('matchedHighRiskArea', null)
+        && request.resource.data.status == resource.data.status;
+    }
+
+    // ===============================================================
+    // Admin-Protected & Priority Assessment Collections
+    // ===============================================================
+
+    match /highRiskAreas/{areaId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidHighRiskArea(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /priorityCriteria/{criteriaId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidPriorityCriteria(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /adminNotifications/{notifId} {
+      allow read, update, delete: if isAdmin();
+      allow create: if isAuthenticated() && isValidHighRiskNotificationCreate(notifId, request.resource.data);
+    }
+
+    match /reliefRequests/{requestId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && isOptionalString(request.resource.data, 'location', 500)
+        && isOptionalString(request.resource.data, 'description', 5000);
+      allow update: if (isAdmin() && isValidReliefRequestStatus(request.resource.data.status))
+        || (isAuthenticated()
+          && resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdBy == resource.data.createdBy
+          && priorityAndStatusUnchanged()
+          && isOptionalString(request.resource.data, 'location', 500)
+          && isOptionalString(request.resource.data, 'description', 5000));
+      allow delete: if isAdmin()
+        || (isAuthenticated() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // ===============================================================
+    // Existing Collections (Preserved Intact)
+    // ===============================================================
+
     match /users/{userId} {
       allow read, create, update, delete: if request.auth != null;
     }
     match /deletedUsers/{emailId} {
-      allow read, create, update, delete: if request.auth != null;
-    }
-    match /reliefRequests/{requestId} {
       allow read, create, update, delete: if request.auth != null;
     }
     match /inventoryItems/{itemId} {
@@ -22,6 +194,10 @@ service cloud.firestore {
     match /disasterIncidents/{incidentId} {
       allow read, create, update, delete: if request.auth != null;
     }
+    match /settings/{settingId} {
+      allow read, create, update, delete: if request.auth != null;
+    }
+
     // Device records with email-approval workflow.
     // isTrusted can only be flipped false -> true (or rejected true) by a write
     // that presents the approvalToken from the email link. The account owner
@@ -77,6 +253,7 @@ service cloud.firestore {
         || validRejection();
       allow delete: if isOwner();
     }
+
     match /users/{userId}/loginHistory/{loginId} {
       allow read, create: if request.auth != null && request.auth.uid == userId;
       allow update: if request.auth != null && request.auth.uid == userId;
