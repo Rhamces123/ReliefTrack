@@ -2,6 +2,7 @@ import {
   collection,
   addDoc,
   setDoc,
+  getDoc,
   getDocs,
   updateDoc,
   deleteDoc,
@@ -11,7 +12,7 @@ import {
   onSnapshot,
   serverTimestamp,
 } from 'firebase/firestore'
-import { db } from '../firebase.js'
+import { auth, db } from '../firebase.js'
 import { syncFamilyFromRequest } from './families.js'
 import { getHighRiskAreas } from './highRiskAreas.js'
 import { getPriorityCriteria } from './priorityCriteria.js'
@@ -625,14 +626,58 @@ export function subscribeReliefRequests(onData, onError, user) {
   )
 }
 
-export async function updateReliefRequestStatus(docId, status) {
+export async function updateReliefRequestStatus(docId, status, actor = null) {
   if (!REQUEST_STATUSES.includes(status)) {
     throw new Error(`Invalid request status: ${status}`)
   }
-  await updateDoc(doc(db, COLLECTION, docId), {
+
+  const reqRef = doc(db, COLLECTION, docId)
+  const snap = await getDoc(reqRef)
+  const existing = snap.exists() ? snap.data() : {}
+  const prevStatus = existing.status || 'pending'
+  const prevHistory = Array.isArray(existing.activityHistory) ? existing.activityHistory : []
+
+  const currentUser = actor || auth.currentUser
+  const actorUid = currentUser?.uid || ''
+  const actorEmail = currentUser?.email || ''
+  const actorName =
+    currentUser?.displayName ||
+    (actorEmail ? actorEmail.split('@')[0] : '') ||
+    'Administrator'
+
+  const updatePayload = {
     status,
+    lastUpdatedBy: actorUid,
+    lastUpdatedByName: actorName,
     updatedAt: serverTimestamp(),
-  })
+  }
+
+  if (prevStatus !== status) {
+    const prevLabel = STATUS_LABELS[prevStatus] || prevStatus
+    const nextLabel = STATUS_LABELS[status] || status
+    const historyEntry = {
+      id: `hist_${Date.now()}`,
+      action: 'status_changed',
+      timestamp: new Date().toISOString(),
+      actorUid,
+      actorName,
+      actorEmail,
+      remarks: `Status updated from ${prevLabel} to ${nextLabel}.`,
+      changes: [
+        {
+          field: 'status',
+          label: 'Status',
+          previousValue: prevLabel,
+          newValue: nextLabel,
+        },
+      ],
+      evidenceAdded: [],
+      status,
+    }
+    updatePayload.activityHistory = [...prevHistory, historyEntry]
+  }
+
+  await updateDoc(reqRef, updatePayload)
 }
 
 export async function updateReliefRequestCoordinates(docId, lat, lng) {

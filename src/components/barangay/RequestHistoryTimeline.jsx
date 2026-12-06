@@ -15,13 +15,34 @@ function formatTimestamp(ts) {
   })
 }
 
+function getTimelineActionLabel(entry) {
+  if (entry.action === 'submitted') return 'Request Submitted'
+  if (entry.action === 'status_changed') {
+    switch (entry.status) {
+      case 'approved':
+        return 'Request Approved'
+      case 'in-progress':
+        return 'Relief In Progress'
+      case 'completed':
+        return 'Request Completed'
+      case 'rejected':
+        return 'Request Rejected'
+      case 'pending':
+        return 'Returned to Pending'
+      default:
+        return 'Status Updated'
+    }
+  }
+  return 'Request Updated'
+}
+
 export default function RequestHistoryTimeline({ request }) {
   const history = Array.isArray(request?.activityHistory) ? request.activityHistory : []
 
-  // Fallback initial entry for legacy requests created before activityHistory was introduced
-  const entries =
+  // Build chronological entries (oldest -> newest)
+  const baseEntries =
     history.length > 0
-      ? [...history].reverse()
+      ? [...history]
       : [
           {
             id: 'legacy-initial',
@@ -31,9 +52,36 @@ export default function RequestHistoryTimeline({ request }) {
             remarks: 'Initial household relief request submitted.',
             changes: [],
             evidenceAdded: [],
-            status: request?.status || 'pending',
+            status: 'pending',
           },
         ]
+
+  // If the request's current status changed before status logging was enabled,
+  // append a fallback status entry so the timeline reflects the latest status.
+  const latestRecordedStatus = baseEntries[baseEntries.length - 1]?.status
+  if (request?.status && latestRecordedStatus && request.status !== latestRecordedStatus) {
+    const prevLabel = getStatusLabel(latestRecordedStatus)
+    const nextLabel = getStatusLabel(request.status)
+    baseEntries.push({
+      id: `status-sync-${request.status}`,
+      action: 'status_changed',
+      timestamp: request?.updatedAt || request?.createdAt,
+      actorName: request?.lastUpdatedByName || 'Administrator',
+      remarks: `Status updated from ${prevLabel} to ${nextLabel}.`,
+      changes: [
+        {
+          field: 'status',
+          label: 'Status',
+          previousValue: prevLabel,
+          newValue: nextLabel,
+        },
+      ],
+      evidenceAdded: [],
+      status: request.status,
+    })
+  }
+
+  const entries = [...baseEntries].reverse()
 
   return (
     <div className="brgy-history-section">
@@ -48,7 +96,7 @@ export default function RequestHistoryTimeline({ request }) {
             <div className="brgy-timeline-card">
               <div className="brgy-timeline-top">
                 <span className="brgy-timeline-action">
-                  {entry.action === 'submitted' ? 'Request Submitted' : 'Request Updated'}
+                  {getTimelineActionLabel(entry)}
                 </span>
                 <span className={`dashboard-status ${getStatusClass(entry.status || request?.status)}`}>
                   {getStatusLabel(entry.status || request?.status)}

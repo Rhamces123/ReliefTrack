@@ -603,7 +603,11 @@ export default function AdminDashboard() {
         await deleteReliefRequest(confirmModal.docId)
         showToast(`Request ${confirmModal.requestId} has been removed.`)
       } else {
-        await updateReliefRequestStatus(confirmModal.docId, confirmModal.targetStatus)
+        await updateReliefRequestStatus(confirmModal.docId, confirmModal.targetStatus, {
+          uid: user?.uid,
+          email: user?.email,
+          displayName,
+        })
         showToast(
           `Request ${confirmModal.requestId} updated to ${getStatusLabel(confirmModal.targetStatus)}!`
         )

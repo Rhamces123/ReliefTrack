@@ -808,7 +808,7 @@ export default function Requests() {
     setUpdatingId(docId)
     setError('')
     try {
-      await updateReliefRequestStatus(docId, status)
+      await updateReliefRequestStatus(docId, status, currentActor)
     } catch (err) {
       setError(err.message || 'Failed to update status.')
     } finally {
