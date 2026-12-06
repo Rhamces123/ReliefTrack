@@ -306,7 +306,10 @@ export async function createReliefRequest(
               fileName: ev.fileName,
               description: ev.description || '',
               isImage: !!ev.isImage,
-              downloadUrl: ev.downloadUrl || '',
+              downloadUrl:
+                ev.downloadUrl && !String(ev.downloadUrl).startsWith('data:')
+                  ? ev.downloadUrl
+                  : '',
             }))
           : [],
         status: 'pending',
@@ -549,7 +552,10 @@ export async function updateReliefRequest(
       fileName: ev.fileName,
       description: ev.description || '',
       isImage: !!ev.isImage,
-      downloadUrl: ev.downloadUrl || '',
+      downloadUrl:
+        ev.downloadUrl && !String(ev.downloadUrl).startsWith('data:')
+          ? ev.downloadUrl
+          : '',
     })),
     status: existingRequest.status || 'pending',
   }

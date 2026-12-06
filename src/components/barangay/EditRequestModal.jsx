@@ -20,6 +20,7 @@ import {
   validateEvidenceFile,
   uploadEvidenceFile,
   formatFileSize,
+  openEvidenceFile,
 } from '../../firebase/evidence'
 import {
   evaluateRequestPriority,
@@ -709,10 +710,16 @@ export default function EditRequestModal({
                       )}
                       <div className="brgy-evidence-meta">
                         <a
-                          href={ev.downloadUrl}
+                          href={ev.downloadUrl && !ev.downloadUrl.startsWith('data:') ? ev.downloadUrl : '#'}
                           target="_blank"
                           rel="noreferrer"
                           className="brgy-evidence-name"
+                          onClick={(e) => {
+                            if (ev.downloadUrl?.startsWith('data:')) {
+                              e.preventDefault()
+                              openEvidenceFile(ev.downloadUrl)
+                            }
+                          }}
                         >
                           <span>{ev.fileName}</span>
                           <ExternalLink size={12} />

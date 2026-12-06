@@ -1,5 +1,6 @@
 import { Clock, User, MessageSquare, Paperclip, ArrowRight, FileText, ExternalLink } from 'lucide-react'
 import { getStatusLabel, getStatusClass } from '../../utils/requestHelpers'
+import { openEvidenceFile } from '../../firebase/evidence'
 
 function formatTimestamp(ts) {
   if (!ts) return '—'
@@ -89,20 +90,38 @@ export default function RequestHistoryTimeline({ request }) {
                     <Paperclip size={12} /> Uploaded Evidence ({entry.evidenceAdded.length}):
                   </div>
                   <div className="brgy-timeline-ev-chips">
-                    {entry.evidenceAdded.map((ev, eIdx) => (
-                      <a
-                        key={ev.id || eIdx}
-                        href={ev.downloadUrl || '#'}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="brgy-timeline-ev-chip"
-                      >
-                        <FileText size={11} />
-                        <span>{ev.fileName}</span>
-                        {ev.description && <em>— {ev.description}</em>}
-                        <ExternalLink size={10} />
-                      </a>
-                    ))}
+                    {entry.evidenceAdded.map((ev, eIdx) => {
+                      const resolvedUrl =
+                        ev.downloadUrl ||
+                        (Array.isArray(request?.evidenceFiles)
+                          ? request.evidenceFiles.find((f) => f.id === ev.id)?.downloadUrl
+                          : '') ||
+                        ''
+                      return (
+                        <a
+                          key={ev.id || eIdx}
+                          href={resolvedUrl && !resolvedUrl.startsWith('data:') ? resolvedUrl : '#'}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="brgy-timeline-ev-chip"
+                          onClick={(e) => {
+                            if (!resolvedUrl) {
+                              e.preventDefault()
+                              return
+                            }
+                            if (resolvedUrl.startsWith('data:')) {
+                              e.preventDefault()
+                              openEvidenceFile(resolvedUrl)
+                            }
+                          }}
+                        >
+                          <FileText size={11} />
+                          <span>{ev.fileName}</span>
+                          {ev.description && <em>— {ev.description}</em>}
+                          <ExternalLink size={10} />
+                        </a>
+                      )
+                    })}
                   </div>
                 </div>
               )}

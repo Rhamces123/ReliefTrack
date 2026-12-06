@@ -19,6 +19,7 @@ import {
   formatFileSize,
   validateEvidenceFile,
   uploadEvidenceFile,
+  openEvidenceFile,
 } from '../firebase/evidence'
 import {
   DEFAULT_PRIORITY_CRITERIA,
@@ -1404,10 +1405,16 @@ export default function Requests() {
                       ) : (
                         <a
                           key={ev.id}
-                          href={ev.downloadUrl}
+                          href={ev.downloadUrl && !ev.downloadUrl.startsWith('data:') ? ev.downloadUrl : '#'}
                           target="_blank"
                           rel="noreferrer"
                           className="brgy-detail-evidence-card"
+                          onClick={(e) => {
+                            if (ev.downloadUrl?.startsWith('data:')) {
+                              e.preventDefault()
+                              openEvidenceFile(ev.downloadUrl)
+                            }
+                          }}
                         >
                           <div className="brgy-detail-ev-pdf">
                             <FileText size={24} />
@@ -2552,10 +2559,16 @@ export default function Requests() {
               </div>
               <div className="brgy-lightbox-actions">
                 <a
-                  href={lightboxImage.url}
+                  href={lightboxImage.url && !lightboxImage.url.startsWith('data:') ? lightboxImage.url : '#'}
                   target="_blank"
                   rel="noreferrer"
                   className="brgy-action-btn view"
+                  onClick={(e) => {
+                    if (lightboxImage.url?.startsWith('data:')) {
+                      e.preventDefault()
+                      openEvidenceFile(lightboxImage.url)
+                    }
+                  }}
                 >
                   <ExternalLink size={13} />
                   <span>Open Original</span>
